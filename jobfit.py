@@ -136,6 +136,9 @@ def tokens(text: str) -> list[str]:
     return [t for t in re.findall(r"[a-z][a-z0-9+#]{2,}", text.lower()) if t not in STOP]
 
 
+
+
+
 def count_skills(text: str) -> Counter:
     c: Counter = Counter()
     for canon, rx in SKILL_RE.items():
@@ -161,6 +164,45 @@ def role_keywords(role: str) -> set[str]:
 def split_roles(role: str) -> list[str]:
     """'DevOps Engineer, SRE, Cloud Engineer' -> three roles (split on , ; | or ' / ')."""
     return [r.strip() for r in re.split(r"[,;|]|\s/\s", role) if r.strip()] or [role]
+
+
+
+TOP_COMPANIES = [
+    "Accenture", "TCS", "Infosys", "Wipro", "HCLTech", "Cognizant", "Capgemini",
+    "Tech Mahindra", "Deloitte", "IBM", "Oracle", "SAP", "Cisco", "Intel",
+    "Amazon", "Google", "Microsoft", "Meta", "Apple", "Nvidia", "Adobe", "Salesforce",
+    "Flipkart", "Razorpay", "Swiggy", "Zomato", "Meesho", "Paytm", "PhonePe",
+    "CRED", "Zepto", "Postman", "BrowserStack", "Freshworks", "Zoho", "Jio"
+]
+
+def linkedin_search_rows(role: str, location: str) -> list[tuple[str, str, str, str, str]]:
+    """Build role, company, location, label, and LinkedIn search URL rows."""
+    roles = split_roles(role)
+    loc_clean = "" if location.lower() == "any" else location.strip().title()
+    loc_param = f"&location={urllib.parse.quote(loc_clean)}" if loc_clean else ""
+    base = "https://www." + "linkedin.com" + "/jobs/search/?keywords="
+
+    links = []
+    for r in roles:
+        q_exact = urllib.parse.quote(f'"{r}"')
+        where_tag = f" ({loc_clean})" if loc_clean else ""
+        label = f"All Companies - {r}{where_tag} (Last 24h)"
+        url = f"{base}{q_exact}{loc_param}&f_TPR=r86400"
+        links.append((r, "All Companies", loc_clean or "Any", label, url))
+        for comp in TOP_COMPANIES:
+            q_comp = urllib.parse.quote(f'"{r}" "{comp}"')
+            label = f"{comp} - {r}{where_tag}"
+            url = f"{base}{q_comp}{loc_param}&f_TPR=r604800"
+            links.append((r, comp, loc_clean or "Any", label, url))
+    return links
+
+
+def linkedin_search_links(role: str, location: str) -> list[tuple[str, str]]:
+    """Build label and URL pairs for report and CLI output."""
+    return [(label, url) for _, _, _, label, url in linkedin_search_rows(role, location)]
+
+
+
 
 
 NEG_TITLE_RE = re.compile(
@@ -884,12 +926,22 @@ def print_table(results: list[dict], top: int, min_match: float):
 def cmd_score(args) -> list[dict]:
     resume = load_json(Path(args.work) / "resume.json", "parse")
     jobs = load_json(Path(args.work) / "jobs.json", "fetch")
-    if not jobs:
-        die("jobs.json is empty - nothing to score.")
-    results = score_all(resume, jobs, args.role, args.min_match, args.near, not args.no_level_penalty)
+    results = score_all(resume, jobs, args.role, args.min_match, args.near, not args.no_level_penalty) if jobs else []
     save_json(Path(args.work) / "matches.json", results)
-    print_table(results, args.top, args.min_match)
+    if results:
+        print_table(results, args.top, args.min_match)
+    else:
+        print("\n  No API/board jobs matched your role and filters.")
+
+    print("\n  All-Companies LinkedIn Searches (Last 24h):")
+    for role_name in split_roles(args.role):
+        loc_clean = "" if args.location.lower() == "any" else args.location.strip().title()
+        loc_param = f"&location={urllib.parse.quote(loc_clean)}" if loc_clean else ""
+        url = "https://www.linkedin.com/jobs/search/?keywords=" + urllib.parse.quote(f'"{role_name}"') + loc_param + "&f_TPR=r86400"
+        print(f"   - {role_name}: {url}")
+    print("  Full company-wise LinkedIn searches are in report.md and the LinkedIn Searches Excel tab.")
     return results
+
 
 
 # --------------------------------------------------------------------------
@@ -915,7 +967,7 @@ def ollama_notes(model: str, resume_text: str, job: dict):
         return None
 
 
-def export_excel(results: list[dict], out_path: Path) -> None:
+def export_excel(results: list[dict], out_path: Path, args=None, resume=None) -> None:
     try:
         import openpyxl
         from openpyxl.styles import Font
@@ -983,6 +1035,25 @@ def export_excel(results: list[dict], out_path: Path) -> None:
         ws.column_dimensions[col].width = width
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if args:
+        linkedin_ws = wb.create_sheet("LinkedIn Searches")
+        linkedin_headers = ["Role", "Company", "Location", "LinkedIn Search URL"]
+        linkedin_ws.append(linkedin_headers)
+        for cell in linkedin_ws[1]:
+            cell.font = bold
+        for role_name, company, search_location, _, url in linkedin_search_rows(args.role, args.location):
+            linkedin_ws.append([role_name, company, search_location, url])
+            link_cell = linkedin_ws.cell(row=linkedin_ws.max_row, column=4)
+            link_cell.hyperlink = url
+            link_cell.style = "Hyperlink"
+        linkedin_ws.freeze_panes = "A2"
+        linkedin_ws.auto_filter.ref = linkedin_ws.dimensions
+        linkedin_ws.column_dimensions["A"].width = 28
+        linkedin_ws.column_dimensions["B"].width = 22
+        linkedin_ws.column_dimensions["C"].width = 20
+        linkedin_ws.column_dimensions["D"].width = 80
+
+    ws.auto_filter.ref = ws.dimensions
     wb.save(out_path)
     print(f"[report] wrote {out_path}  ({len(results)} job(s))")
 
@@ -1009,6 +1080,11 @@ def cmd_report(args) -> None:
         pot = f"{r['potential']:.0f}%" if r["potential"] > r["match"] + 0.5 else "-"
         link = f"[{r['title']}]({r['url']})" if r["url"] else r["title"]
         lines.append(f"| {r['rank']} | {r['match']:.0f}% | {pot} | {WHERE_LABEL.get(r['where'], '-')} | {link} - {r['company'] or r['source']} | {r['label']} |")
+
+    lines += ["", "<details>", "<summary>Direct LinkedIn Job Searches</summary>", ""]
+    for label, url in linkedin_search_links(args.role, args.location):
+        lines.append(f"- [{label}]({url})")
+    lines += ["", "</details>", ""]
 
     gap = Counter()
     for r in pool:
@@ -1059,7 +1135,7 @@ def cmd_report(args) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[report] wrote {out}  ({len(detail)} job(s) with detailed suggestions)")
-    export_excel(results, Path(args.out) / "matches.xlsx")
+    export_excel(results, Path(args.out) / "matches.xlsx", args, resume)
 
 
 # --------------------------------------------------------------------------
@@ -1122,10 +1198,10 @@ def main():
         cmd_score(args)
     elif args.cmd == "report":
         cmd_report(args)
+
     else:
         cmd_parse(args)
-        if not cmd_fetch(args):
-            sys.exit(1)
+        cmd_fetch(args)
         cmd_score(args)
         cmd_report(args)
 

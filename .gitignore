@@ -16,3 +16,6 @@ jobfit_out/
 jobfit_*/
 *.xlsx
 *.bak
+
+# macOS metadata
+.DS_Store
